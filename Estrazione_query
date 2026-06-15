@@ -1,0 +1,96 @@
+#!/bin/bash
+#connessione al db,estrazione query acquisti da customer, popolamenti di file di estrazione ed errori
+
+# 1. Configurazione credenziali
+USER="SH"
+PASS="oracle"
+HOST="127.0.0.1"
+PORT="1521"
+SERVICE="FREEPDB1"
+#Stringa di connessione al DB
+DB_CONN="$USER/$PASS@//$HOST:$PORT/$SERVICE"
+
+OUTPUT_FILE="utenti_filtrati.csv"
+LOG_FILE="$(date +%Y-%m-%d_%H-%M-%S)_errori.log"
+QUERY="
+SET PAGESIZE 0;
+SET FEEDBACK OFF;
+SET HEADING OFF;
+SET LINESIZE 32767;
+SET TRIMSPOOL ON;
+SELECT TRIM(c.cust_id) || ';' || TRIM(c.cust_first_name) || ';' || c.cust_last_name|| ';' || TRIM(s.amount_sold)
+from sales s join  customers c on (s.cust_id=c.cust_id)
+where c.cust_id between 2 and 100
+and time_id between to_date('01-JAN-2019','dd-month-yyyy') and to_date('31-DEC-2022','dd-month-yyyy');
+"
+# Puliamo il file di log all'inizio (opzionale)  in quanto > svuota il file
+# echo "--- Inizio elaborazione del $(date) ---" > "$LOG_FILE"
+
+while IFS=';' read -r id first_name last_name salary; do
+
+# 1. Controlliamo se la riga contiene un errore Oracle
+if [[ "$id" == "ORA-"* ]]; then
+# 2. inseriamo nel file di log errori questo ORA errore
+     echo "[$(date +%T)] ERRORE ORACLE: $id" >> $LOG_FILE
+     continue # Salta questa riga e passa alla prossima
+fi
+# 2. Saltiamo righe vuote
+   [ -z "$id" ] && continue
+# 3. Se è tutto ok, scriviamo nel file di output
+   echo "$id|$first_name|$last_name|$salary"
+
+# 4.Gestiamo la ridirezione totale alla fine del ciclo
+done < <(sqlplus -S "$DB_CONN" <<EOF 
+      WHENEVER SQLERROR CONTINUE;   
+	  $QUERY
+	  exit; 
+EOF
+) > "$OUTPUT_FILE" 2>> "$LOG_FILE"
+
+sqlplus -S "HR/oracle@127.0.0.1:1521/FREEPDB1" <<EOF >> "$LOG_FILE" 2>&1
+ Se si verifica un errore SQL o PL/SQL, esce interrompendo tutto
+    WHENEVER SQLERROR EXIT FAILURE;
+    
+    -- Abilita la visualizzazione dell'output (es. DBMS_OUTPUT.PUT_LINE)
+    SET SERVEROUTPUT ON;
+
+    -- Lancio della procedura
+    EXEC ELAB_200226.increase_low_salaries;
+
+    exit;
+EOF
+
+EXIT_CODE=$?
+# 3. Controllo del codice di uscita (Exit Code)
+
+if [ $EXIT_CODE -ne 0 ]; then
+    printf 'ERROR: La procedura ha riscontrato un errore bloccante (Codice: %s).\n' "$EXIT_CODE" >&2
+    printf 'Controlla il file di log per i dettagli: %s\n' "$LOG_FILE" >&2
+    exit $EXIT_CODE
+else
+    printf 'SUCCESS: Procedura completata con successo!\n'
+fi
+
+# ── Lancio script di backup ──────────────────────────────────────
+BACKUP_SCRIPT="./robust_script_backup.sh"
+BACKUP_SOURCE_DIR="/home/oracle"
+BACKUP_PATTERN="utenti_filtrati*.csv"
+
+# Verifica esistenza e permessi di esecuzione dello script
+[[ -f "$BACKUP_SCRIPT" ]]  || { printf 'ERROR: Script non trovato: %s\n' "$BACKUP_SCRIPT" >&2; exit 1; }
+[[ -x "$BACKUP_SCRIPT" ]]  || { printf 'ERROR: Script non eseguibile: %s\n' "$BACKUP_SCRIPT" >&2; exit 1; }
+
+# Verifica che la source dir esista
+[[ -d "$BACKUP_SOURCE_DIR" ]] || { printf 'ERROR: Directory non trovata: %s\n' "$BACKUP_SOURCE_DIR" >&2; exit 1; }
+
+printf 'INFO: Avvio backup da %s con pattern %s\n' "$BACKUP_SOURCE_DIR" "$BACKUP_PATTERN"
+
+if ! "$BACKUP_SCRIPT" "$BACKUP_SOURCE_DIR" "$BACKUP_PATTERN" >> "$LOG_FILE" 2>&1; then
+    printf 'ERROR: Lo script di backup ha fallito (codice: %s). Controlla: %s\n' "$?" "$LOG_FILE" >&2
+    exit 1
+fi
+
+	printf 'SUCCESS: Backup ed elaborazioni completate.\n'
+
+
+echo "Elaborazione conclusa. Controlla '$LOG_FILE' per eventuali anomalie."
